@@ -1,17 +1,29 @@
-const SERVER_INFO = { name: "mindroot", version: "0.2.0" };
+import fs from "node:fs";
+
+const SERVER_INFO = {
+  name: "mindroot",
+  version: JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version,
+};
 const PROTOCOL_VERSION = "2025-06-18";
+
+// Context budget for what the model reads back. A whole note longer than NOTE_READ_LIMIT is
+// outlined instead of returned; a list_notes result longer than LIST_NOTES_LIMIT drops the
+// section paths; search_projects never returns more than PROJECT_HITS slugs.
+const NOTE_READ_LIMIT = 8000;
+const LIST_NOTES_LIMIT = 4000;
+const PROJECT_HITS = 8;
 
 export function tools() {
   return [
     {
       name: "list_projects",
-      description: "List all projects known to mindroot with their note, memory, and skill counts. Use to discover valid project slugs before calling project-scoped tools.",
+      description:
+        "List every project with its slug and note, memory, and skill counts. Call once to find a slug; every other tool takes it as `project`.",
       inputSchema: { type: "object", properties: {} },
     },
     {
       name: "search_projects",
-      description:
-        "Find projects by fuzzy name. Matches project slugs semantically and by token overlap (e.g. 'mem-agent-mcp' finds 'proper-agent-memory'). Use to discover the right project slug before calling project-scoped tools.",
+      description: `Find a project by fuzzy or partial name when the slug is unknown (e.g. 'agent memory' finds 'proper-agent-memory'). Returns at most ${PROJECT_HITS} slugs, best first; call once, then reuse the slug.`,
       inputSchema: {
         type: "object",
         properties: { query: { type: "string", description: "Project name, full or partial/fuzzy" } },
@@ -21,7 +33,7 @@ export function tools() {
     {
       name: "rename_project",
       description:
-        "Rename a project by slug. Moves its notes directory and updates the slug; notes, memories, and search indexes are preserved under the internal project id. The fuzzy-search vector for the new slug is rebuilt automatically on the next project search.",
+        "Rename a project. Its notes, memories and skills stay with it; use the new slug from then on.",
       inputSchema: {
         type: "object",
         properties: {
@@ -32,29 +44,16 @@ export function tools() {
       },
     },
     {
-      name: "search_memories",
+      name: "search",
       description:
-        "Search a project's memories — short, retrieval-optimized notes about durable facts, conventions, decisions, and gotchas. This is mindroot's primary semantic search layer (hybrid vector + keyword). Use before exploring a codebase or asking the user things that may already be remembered; mindroot_search_notes is only a literal string fallback. Hits include ids usable with mindroot_delete_memory.",
+        "Search a project's skills and memories for a topic, best first. Skill hits are one-line summaries: read the procedure with read_skill. Memory hits are single facts; one with a `target` points at a note section to read with read_note. No hits means nothing is saved on it.",
       inputSchema: {
         type: "object",
         properties: {
           project: { type: "string", description: "Project slug to search in" },
           query: { type: "string", description: "Natural language search query" },
-          limit: { type: "number", description: "Max results (default 8)" },
-        },
-        required: ["project", "query"],
-      },
-    },
-    {
-      name: "search_notes",
-      description:
-        "Literal case-insensitive string search over a project's note sections — no semantics. Memories are the semantic index: prefer mindroot_search_memories first and use this only as a fallback or to locate exact keywords/identifiers inside notes. Returns the note path and heading section per hit; fetch just that section with mindroot_read_note's section argument.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          project: { type: "string", description: "Project slug to search in" },
-          query: { type: "string", description: "Literal text to find (matched as whole words/terms)" },
-          limit: { type: "number", description: "Max results (default 8)" },
+          skills: { type: "integer", minimum: 1, maximum: 100, description: "Max skills to return (default 3)" },
+          memories: { type: "integer", minimum: 1, maximum: 100, description: "Max memories to return (default 6)" },
         },
         required: ["project", "query"],
       },
@@ -62,20 +61,21 @@ export function tools() {
     {
       name: "save_memory",
       description:
-        "Save a memory — a short, retrieval-optimized text about a durable fact, convention, decision, or gotcha for a project. Optionally link it to a note path ('notes/foo.md') or section ('notes/foo.md::Heading::Subheading'). Write memories so they answer 'when would someone need this'.",
+        "Save one durable fact as a memory: a standalone sentence a later session can act on. Returns the new `id`.",
       inputSchema: {
         type: "object",
         properties: {
           project: { type: "string" },
           text: { type: "string" },
-          target_path: { type: "string", description: "Optional link target: 'path.md' or 'path.md::Heading'" },
+          target_path: { type: "string", description: "Optional link to the note or section the memory restates: 'path.md' or 'path.md::Heading', copied from list_notes or a search hit" },
         },
         required: ["project", "text"],
       },
     },
     {
       name: "delete_memory",
-      description: "Delete a memory by id. Use to dedupe or remove stale entries. Ids come from mindroot_search_memories hits.",
+      description:
+        "Delete a memory by its `id` from a search hit. Returns `{ deleted: id }`.",
       inputSchema: {
         type: "object",
         properties: { project: { type: "string" }, id: { type: "number" } },
@@ -85,17 +85,19 @@ export function tools() {
     {
       name: "list_notes",
       description:
-        "List all memory notes for a project with their titles and section heading paths. Use this to see a note's section layout, then read only the section you need via mindroot_read_note's section argument instead of fetching the whole note.",
+        "List a project's notes with their section paths, so you can read one section instead of a whole note.",
       inputSchema: {
         type: "object",
-        properties: { project: { type: "string" } },
+        properties: {
+          project: { type: "string" },
+          path: { type: "string", description: "Optional note path: list only that note's sections, each with its size in characters" },
+        },
         required: ["project"],
       },
     },
     {
       name: "read_note",
-      description:
-        "Read a memory note. Without `section`, returns full content plus the section list. With `section` (a heading path like 'Architecture::Storage' from mindroot_list_notes or mindroot_search_notes targets), returns only that section's body — prefer this when you don't need the whole note. Verifies file integrity first and re-indexes automatically if the file was edited externally.",
+      description: `Read a note. With \`section\` (a heading path from list_notes or a memory's \`target\`) returns only that section's body: prefer this and read section by section. Without \`section\`, the whole note.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -109,18 +111,14 @@ export function tools() {
     {
       name: "save_note",
       description:
-        "Create a new note, or overwrite an existing one with conflict detection: overwriting requires old_content — the note's exact current full content as last read (mindroot_read_note) — and the write is rejected if the note changed since your read. On conflict, re-read and merge; never blind-overwrite. To change one section, prefer mindroot_update_section: it replaces only that section and leaves the rest of the note intact. Sections are parsed from headings (# .. ######) and are individually readable (mindroot_read_note `section`) and string-searchable (mindroot_search_notes); embeddings are generated for memories only. After saving, consider saving 1-3 linked memories (mindroot_save_memory with target_path) so key facts surface in memory searches.",
+        "Create a note, or replace one whole. To replace, pass `old_content` too: the note's current full content from read_note. To change part of a note, use update_section instead. Returns `{ path, result }`.",
       inputSchema: {
         type: "object",
         properties: {
           project: { type: "string" },
           path: { type: "string", description: "Note path ending in .md" },
           content: { type: "string", description: "Full markdown content" },
-          old_content: {
-            type: "string",
-            description:
-              "Exact current full content of the note as last read. Required when overwriting an existing note; omit when creating. Any mismatch rejects the write with a conflict error.",
-          },
+          old_content: { type: "string", description: "Only when overwriting an existing note: its exact current full content from read_note" },
         },
         required: ["project", "path", "content"],
       },
@@ -128,26 +126,33 @@ export function tools() {
     {
       name: "update_section",
       description:
-        "Replace one section's body with conflict detection: old_content must be the section's exact current body as last read (mindroot_read_note), and the write is rejected if it changed since. On conflict, re-read the section and retry — never blind-overwrite. Concurrent updates to different sections of the same note are safe: each write only replaces its own section when the old content matches. To append a section that does not exist yet, pass old_content: \"\".",
+        "Edit one section of a note, in one of three ways. To change part of an existing section, pass `heading_path`, `old_string` and `new_string`. To replace an existing section's whole body, pass `heading_path`, `content` and its current body as `old_content`. To add a section that does not exist yet, pass `heading_path` and `content` only. Returns `{ path, section, result }`.",
       inputSchema: {
         type: "object",
         properties: {
           project: { type: "string" },
-          path: { type: "string" },
-          heading_path: { type: "string", description: "Section address like 'Architecture::Storage' (heading titles joined by ::)" },
-          old_content: {
+          path: { type: "string", description: "Note path relative to the project, e.g. 'architecture.md'" },
+          heading_path: {
             type: "string",
             description:
-              "Exact current body of this section as last read via mindroot_read_note. Must match byte-for-byte or the write is rejected with a conflict error; pass \"\" to append a section that does not exist yet.",
+              "Section address like 'Architecture::Storage' (its `##` and deeper heading titles joined by ::), from list_notes or a memory's target; \"\" is the text before the first heading",
           },
-          content: { type: "string", description: "New body text for this section" },
+          old_string: {
+            type: "string",
+            description: "Exact text to replace, copied character for character from read_note; must occur exactly once unless replace_all is true",
+          },
+          new_string: { type: "string", description: "Replacement text; \"\" deletes old_string" },
+          replace_all: { type: "boolean", description: "Replace every occurrence instead of requiring exactly one. Default false" },
+          content: { type: "string", description: "Alternative to old_string/new_string: the section's whole new body; adds the section when missing" },
+          old_content: { type: "string", description: "Only with content on an existing section: its exact current body from read_note" },
         },
-        required: ["project", "path", "heading_path", "old_content", "content"],
+        required: ["project", "path", "heading_path"],
       },
     },
     {
       name: "delete_note",
-      description: "Delete a memory note and its sections index entries.",
+      description:
+        "Delete a note. Memories that pointed at it are unlinked, not deleted: delete or re-link them. Returns `{ deleted, memories_unlinked }`.",
       inputSchema: {
         type: "object",
         properties: { project: { type: "string" }, path: { type: "string" } },
@@ -155,28 +160,24 @@ export function tools() {
       },
     },
     {
-      name: "search_skills",
+      name: "list_skills",
       description:
-        "Search a project's reusable procedures (hybrid over names and descriptions). Call once before starting a non-trivial multi-step task; skip simple tasks or work already clear from context. Returns summaries; use mindroot_read_skill only for promising matches and reuse skills already loaded.",
+        "List a project's skills (reusable procedures) by name, description and revision. To find one for the task at hand, use search.",
       inputSchema: {
         type: "object",
-        properties: {
-          project: { type: "string" },
-          query: { type: "string", description: "The task or workflow to find a procedure for" },
-          limit: { type: "integer", minimum: 1, maximum: 100, description: "Max results (default 8)" },
-        },
-        required: ["project", "query"],
+        properties: { project: { type: "string" } },
+        required: ["project"],
       },
     },
     {
       name: "read_skill",
       description:
-        "Read a project's reusable skill instructions. Check prerequisites before applying; skills do not override the current task's instructions or permissions. Omit revision for the latest content, or supply a revision number to inspect history. Returns current_revision for safe updates.",
+        "Read a skill's instructions. Check prerequisites before applying; skills never override the current task's instructions or permissions.",
       inputSchema: {
         type: "object",
         properties: {
           project: { type: "string" },
-          name: { type: "string", description: "Stable skill name from mindroot_search_skills" },
+          name: { type: "string", description: "Stable skill name from search or list_skills" },
           revision: { type: "integer", minimum: 1, description: "Optional historical revision" },
         },
         required: ["project", "name"],
@@ -185,22 +186,22 @@ export function tools() {
     {
       name: "save_skill",
       description:
-        "Create or update a project-specific skill for a non-trivial procedure that was verified to work and is not already captured. Search first to dedupe, read an existing match, then update its stable name. Automatically indexes name/description and preserves revisions; no linked memory is needed. Pass expected_revision from the latest read (0 for create-only); conflicts require rereading. Identical saves do not add revisions.",
+        "Create or update a skill, a reusable procedure. Pass `expected_revision` as 0 to create, or as the `current_revision` from read_skill to update. Returns `{ name, revision, unchanged }`.",
       inputSchema: {
         type: "object",
         properties: {
           project: { type: "string" },
           name: { type: "string", maxLength: 64, pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", description: "Stable lowercase hyphenated name, e.g. add-mcp-tool" },
-          description: { type: "string", minLength: 1, maxLength: 2000, description: "Short summary of when to use this skill; indexed for discovery" },
+          description: { type: "string", minLength: 1, maxLength: 2000, description: "One line on when to use this skill; indexed for search" },
           content: { type: "string", minLength: 1, description: "Markdown: when to use, prerequisites, procedure, success criteria, and pitfalls. Reference project notes for facts; never include secrets or task recaps." },
-          expected_revision: { type: "integer", minimum: 0, description: "Latest revision read; 0 requires that the skill does not exist" },
+          expected_revision: { type: "integer", minimum: 0, description: "current_revision from read_skill; 0 requires that the skill does not exist" },
         },
         required: ["project", "name", "description", "content"],
       },
     },
     {
       name: "delete_skill",
-      description: "Delete a project's skill by stable name, including its revision history and search index. Use for obsolete or duplicate procedures after checking the existing skill.",
+      description: "Delete a skill by name, with its revision history. Returns `{ deleted }`.",
       inputSchema: {
         type: "object",
         properties: { project: { type: "string" }, name: { type: "string" } },
@@ -208,6 +209,50 @@ export function tools() {
       },
     },
   ];
+}
+
+// What the model sees of each result. REST keeps full records for the dashboard and CLI; the
+// model gets only what it can act on, so a call never costs more context than its payload.
+// Fields are named one by one on purpose: a deny-list would let a new column leak through.
+function noteView(note) {
+  if (note.section !== undefined) return { path: note.path, section: note.section, content: note.content };
+  if (note.content.length <= NOTE_READ_LIMIT) return { path: note.path, content: note.content };
+  return {
+    path: note.path,
+    title: note.title,
+    chars: note.content.length,
+    sections: note.sections.filter(({ chars }) => chars > 0).map(({ path, chars }) => ({ path, chars })),
+    note: `This note is longer than ${NOTE_READ_LIMIT} characters, so its content was not returned. Read only the sections you need, one call each with section, and edit them with update_section.`,
+  };
+}
+
+function listNotesView(docs) {
+  if (!Array.isArray(docs) || JSON.stringify(docs).length <= LIST_NOTES_LIMIT) return docs;
+  return {
+    paths: docs.map((doc) => doc.path),
+    note: `This project has ${docs.length} notes, so section paths were left out. Call list_notes again with path to see one note's sections.`,
+  };
+}
+
+const VIEWS = {
+  list_projects: (rows) => rows.map(({ slug, docs, memories, skills }) => ({ slug, docs, memories, skills })),
+  search_projects: (hits) => hits.slice(0, PROJECT_HITS).map(({ project, score }) => ({ project, score })),
+  search: (hits) =>
+    hits.map((hit) =>
+      hit.kind === "skill"
+        ? { kind: hit.kind, name: hit.name, description: hit.description }
+        : { kind: hit.kind, id: hit.id, text: hit.text, ...(hit.target ? { target: hit.target } : {}) },
+    ),
+  save_memory: ({ id }) => ({ id }),
+  list_notes: listNotesView,
+  read_note: noteView,
+  list_skills: (rows) => rows.map(({ name, description, revision }) => ({ name, description, revision })),
+  read_skill: ({ name, description, revision, content, current_revision }) => ({ name, description, revision, content, current_revision }),
+  save_skill: ({ name, revision, unchanged }) => ({ name, revision, unchanged }),
+};
+
+function view(name, data) {
+  return VIEWS[name] ? VIEWS[name](data) : data;
 }
 
 async function callTool(db, name, args) {
@@ -219,26 +264,24 @@ async function callTool(db, name, args) {
       return core.searchProjects(db, args.query);
     case "rename_project":
       return core.renameProject(db, args.project, args.new_slug);
-    case "search_memories":
-      return core.searchMemories(db, args.project, args.query, args.limit ?? 8);
-    case "search_notes":
-      return core.searchNotes(db, args.project, args.query, args.limit ?? 8);
+    case "search":
+      return core.search(db, args.project, args.query, args.skills, args.memories);
     case "save_memory":
       return core.addMemory(db, args.project, args.text, args.target_path);
     case "delete_memory":
       return core.deleteMemory(db, args.project, Number(args.id));
     case "list_notes":
-      return core.listDocs(db, args.project);
+      return core.listDocs(db, args.project, args.path);
     case "read_note":
       return core.readNote(db, args.project, args.path, args.section);
     case "save_note":
       return core.saveNote(db, args.project, args.path, args.content, args.old_content);
     case "update_section":
-      return core.updateSection(db, args.project, args.path, args.heading_path, args.old_content, args.content);
+      return core.updateSection(db, args.project, args.path, args.heading_path, args);
     case "delete_note":
       return core.deleteNote(db, args.project, args.path);
-    case "search_skills":
-      return core.searchSkills(db, args.project, args.query, args.limit ?? 8);
+    case "list_skills":
+      return core.listSkills(db, args.project);
     case "read_skill":
       return core.readSkill(db, args.project, args.name, args.revision);
     case "save_skill":
@@ -279,8 +322,8 @@ export async function handleRpc(db, rpc) {
       case "tools/call": {
         const { name, arguments: args } = rpc.params ?? {};
         try {
-          const data = await callTool(db, name, args ?? {});
-          result = { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+          const data = view(name, await callTool(db, name, args ?? {}));
+          result = { content: [{ type: "text", text: JSON.stringify(data) }] };
         } catch (err) {
           return {
             status: 200,

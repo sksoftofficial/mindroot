@@ -13,8 +13,7 @@ const EXPECTED_TOOLS = [
   "list_projects",
   "search_projects",
   "rename_project",
-  "search_memories",
-  "search_notes",
+  "search",
   "save_memory",
   "delete_memory",
   "list_notes",
@@ -22,7 +21,7 @@ const EXPECTED_TOOLS = [
   "save_note",
   "update_section",
   "delete_note",
-  "search_skills",
+  "list_skills",
   "read_skill",
   "save_skill",
   "delete_skill",
@@ -62,20 +61,33 @@ test("unknown tool returns clean error", async () => {
 });
 
 test("search without project is a clean isError", async () => {
-  const res = await call("search_memories", { query: "x" });
+  const res = await call("search", { query: "x" });
   assert.equal(res.body.result.isError, true);
   assert.match(res.body.result.content[0].text, /project is required/);
 });
 
 test("invalid slug is rejected before any lookup", async () => {
-  const res = await call("search_memories", { project: "../evil", query: "x" });
+  const res = await call("search", { project: "../evil", query: "x" });
   assert.equal(res.body.result.isError, true);
   assert.match(res.body.result.content[0].text, /invalid project slug/);
 });
 
 test("unknown project is a clean error", async () => {
-  const res = await call("search_memories", { project: "ghost", query: "x" });
+  const res = await call("search", { project: "ghost", query: "x" });
   assert.match(res.body.result.content[0].text, /unknown project: ghost/);
+});
+
+test("search requires a query before resolving the project", async () => {
+  const res = await call("search", { project: "ghost" });
+  assert.equal(res.body.result.isError, true);
+  assert.match(res.body.result.content[0].text, /query is required/);
+});
+
+test("tool results are compact JSON", async () => {
+  const res = await call("list_projects", {});
+  const text = res.body.result.content[0].text;
+  assert.equal(Array.isArray(JSON.parse(text)), true);
+  assert.equal(text.includes("\n"), false);
 });
 
 test("rename_project moves slug, dir, and embeddings", async () => {
@@ -114,23 +126,28 @@ test("rename_project moves slug, dir, and embeddings", async () => {
   assert.match(bad.body.result.content[0].text, /invalid project slug/);
 });
 
-test("update_section appends a missing section", async () => {
-  await call("save_note", {
+test("update_section appends a missing section and returns a receipt, not the note", async () => {
+  const created = await call("save_note", {
     project: "section-upsert",
     path: "note.md",
     content: "# Note\n\n## Existing\n\nkeep me\n",
   });
+  assert.deepEqual(JSON.parse(created.body.result.content[0].text), { path: "note.md", result: "created" });
 
   const res = await call("update_section", {
     project: "section-upsert",
     path: "note.md",
     heading_path: "Added",
-    old_content: "",
     content: "new body",
   });
   assert.equal(res.body.result.isError, undefined);
+  assert.deepEqual(JSON.parse(res.body.result.content[0].text), {
+    path: "note.md",
+    section: "Added",
+    result: "appended",
+  });
 
-  const note = JSON.parse(res.body.result.content[0].text);
+  const note = JSON.parse((await call("read_note", { project: "section-upsert", path: "note.md" })).body.result.content[0].text);
   assert.equal(note.content, "# Note\n\n## Existing\n\nkeep me\n\n## Added\n\nnew body\n");
-  assert.ok(note.sections.some((section) => section.path === "Added"));
+  assert.deepEqual(Object.keys(note), ["path", "content"]);
 });

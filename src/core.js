@@ -10,13 +10,15 @@ import {
   reindexDoc,
   httpError,
 } from "./indexer.js";
-import { appendSection, parseMarkdown, replaceSectionBody } from "./markdown.js";
-import { embedDoc } from "./embedder.js";
+import { appendSection, parseMarkdown, replaceSectionBody, docTitle } from "./markdown.js";
+import { findMatches, foundElsewhere, missHint, replaceMatches } from "./edit.js";
+import { didYouMean, listing, suggest } from "./suggest.js";
+import { embedDoc, embedQuery } from "./embedder.js";
 import { ONNX_MODEL_ID } from "./paths.js";
-import { searchMemories as hybridSearchMemories, searchNotes as hybridSearchNotes, searchProjects } from "./search.js";
+import { searchProjects, hasSearchable, rankSearch } from "./search.js";
 
 export { searchProjects };
-export { listSkills, readSkill, saveSkill, deleteSkill, searchSkills } from "./skills.js";
+export { listSkills, readSkill, saveSkill, deleteSkill } from "./skills.js";
 
 export async function listProjects(db) {
   return db
@@ -63,7 +65,8 @@ export async function renameProject(db, from, to) {
   return { renamed: { from, to } };
 }
 
-export async function listDocs(db, slug) {
+export async function listDocs(db, slug, relPath) {
+  if (relPath !== undefined && relPath !== null && relPath !== "") return outlineNote(db, slug, relPath);
   const project = getProjectRow(db, slug);
   const docs = db
     .prepare("SELECT id, rel_path, title, indexed_at FROM docs WHERE project_id = ? ORDER BY rel_path")
@@ -79,6 +82,35 @@ export async function listDocs(db, slug) {
   return result;
 }
 
+// One note's headings with body sizes: enough to choose sections before paying to read them.
+// A bare `# Title` parses as an empty section and is left out, as it is in the index.
+async function outlineNote(db, slug, relPath) {
+  const { content } = await verifyAndLoadDoc(db, slug, relPath);
+  const parsed = parseMarkdown(content);
+  return {
+    path: relPath,
+    title: docTitle(parsed, path.basename(relPath)),
+    chars: content.length,
+    sections: parsed.sections.filter((s) => s.body.trim()).map((s) => ({ path: s.path, chars: s.body.length })),
+  };
+}
+
+// The section list doubles as the map of where to look instead. Only sections that hold text
+// are listed, because an empty one (a bare `# Title`) is not addressable.
+function sectionNotFound(relPath, section, sections, hint) {
+  const paths = sections.filter((s) => s.body.trim()).map((s) => s.path);
+  return httpError(
+    404,
+    [
+      `section not found: '${section}' in ${relPath}.${didYouMean(paths, section)}`,
+      paths.length ? listing("Sections", paths) : "It has no sections yet.",
+      hint,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
+}
+
 export async function readNote(db, slug, relPath, section) {
   await verifyAndLoadDoc(db, slug, relPath);
   const project = getProjectRow(db, slug);
@@ -89,7 +121,7 @@ export async function readNote(db, slug, relPath, section) {
   const parsed = parseMarkdown(content);
   if (section !== undefined && section !== null) {
     const sec = parsed.sections.find((s) => s.path === section);
-    if (!sec) throw httpError(404, `section not found: ${section}`);
+    if (!sec) throw sectionNotFound(relPath, section, parsed.sections);
     return {
       path: relPath,
       title: doc.title,
@@ -102,7 +134,7 @@ export async function readNote(db, slug, relPath, section) {
     path: relPath,
     title: doc.title,
     updated_at: doc.indexed_at,
-    sections: parsed.sections.map((s) => ({ path: s.path, level: s.level })),
+    sections: parsed.sections.map((s) => ({ path: s.path, level: s.level, chars: s.body.length })),
     content,
   };
 }
@@ -130,38 +162,40 @@ async function readRawNote(full) {
   }
 }
 
+// Writes return a receipt, never the note: the caller already knows what it wrote.
 async function writeNote(db, slug, relPath, content) {
   const full = safeJoin(slug, relPath);
   await fs.mkdir(path.dirname(full), { recursive: true });
   await fs.writeFile(full, content, "utf8");
   const stat = await fs.stat(full);
   await reindexDoc(db, slug, relPath, content, Math.floor(stat.mtimeMs));
-  return readNote(db, slug, relPath);
 }
 
 export function saveNote(db, slug, relPath, content, oldContent) {
+  if (!validSlug(slug)) throw httpError(400, `invalid project slug: ${slug}`);
+  if (typeof content !== "string") throw httpError(400, "content is required: the note's full markdown");
   const full = safeJoin(slug, relPath);
   return withNoteWrite(full, async () => {
     const current = await readRawNote(full);
     if (current === null) {
-      if (oldContent !== undefined && oldContent !== null && oldContent !== "") {
-        throw httpError(400, `note does not exist yet: ${relPath} (create it without old_content)`);
-      }
-    } else {
-      if (typeof oldContent !== "string") {
-        throw httpError(
-          400,
-          `old_content required to overwrite existing note: ${relPath} (pass its exact current content from mindroot_read_note)`,
-        );
-      }
-      if (oldContent !== current) {
-        throw httpError(
-          409,
-          `conflict: note '${relPath}' changed since read (expected ${oldContent.length} chars, current ${current.length}). Re-read the note, merge your changes, and retry with its current content as old_content`,
-        );
-      }
+      if (oldContent) throw httpError(400, `note does not exist yet: ${relPath} (create it without old_content)`);
+      await writeNote(db, slug, relPath, content);
+      return { path: relPath, result: "created" };
     }
-    return writeNote(db, slug, relPath, content);
+    if (typeof oldContent !== "string") {
+      throw httpError(
+        400,
+        `old_content required to overwrite existing note: '${relPath}'. To change part of it, use update_section instead; to replace the whole note, pass its exact current content from read_note`,
+      );
+    }
+    if (oldContent !== current) {
+      throw httpError(
+        409,
+        `conflict: note '${relPath}' changed since read (expected ${oldContent.length} chars, current ${current.length}). Re-read the note, merge your changes, and retry with its current content as old_content, or change just the section you need with update_section`,
+      );
+    }
+    await writeNote(db, slug, relPath, content);
+    return { path: relPath, result: "overwritten" };
   });
 }
 
@@ -183,40 +217,114 @@ export async function deleteNote(db, slug, relPath) {
     }
     db.prepare("DELETE FROM docs WHERE id = ?").run(doc.id);
   }
-  db.prepare(
+  const unlinked = db.prepare(
     "UPDATE memories SET target_path = NULL, updated_at = ? WHERE project_id = ? AND (target_path = ? OR target_path LIKE ?)",
-  ).run(Date.now(), project.id, relPath, relPath + "::%");
-  return { deleted: relPath };
+  ).run(Date.now(), project.id, relPath, relPath + "::%").changes;
+  return { deleted: relPath, memories_unlinked: unlinked };
 }
 
-export function updateSection(db, slug, relPath, headingPath, oldContent, newContent) {
+// Two ways to change one section. `old_string`/`new_string` replace exact text inside it:
+// the match itself proves the text is current, so untouched lines can never be lost and no
+// `old_content` is needed. `content` sets the whole body instead, and appends the section as
+// a new `##` heading when it does not exist yet.
+export function updateSection(db, slug, relPath, headingPath, edit = {}) {
+  // The slug becomes part of the file path below, so it must be validated before anything else.
+  if (!validSlug(slug)) throw httpError(400, `invalid project slug: ${slug}`);
+  if (typeof headingPath !== "string") throw httpError(400, "heading_path is required");
+  const {
+    old_string: oldString,
+    new_string: newString,
+    replace_all: replaceAll,
+    old_content: oldContent,
+    content: body,
+  } = edit;
+  const replacing = oldString !== undefined && oldString !== null;
+  const setting = body !== undefined && body !== null;
+  if (replacing && setting) throw httpError(400, "pass either old_string with new_string, or content, not both");
+  if (!replacing && !setting) {
+    throw httpError(400, "pass old_string and new_string to edit part of the section, or content to set its whole body");
+  }
+  if (replacing) {
+    if (typeof oldString !== "string" || !oldString) {
+      throw httpError(
+        400,
+        "old_string must be a non-empty string: the exact text to replace, copied from read_note. To set a section's whole body or add a new section, pass content instead",
+      );
+    }
+    if (typeof newString !== "string") {
+      throw httpError(400, 'new_string is required: the text that replaces old_string ("" to delete it)');
+    }
+    if (oldString === newString) throw httpError(400, "No changes to apply: old_string and new_string are identical");
+    if (oldContent !== undefined && oldContent !== null) {
+      throw httpError(
+        400,
+        "old_content is not used with old_string: matching old_string already proves the text is current. Drop old_content and retry",
+      );
+    }
+  }
   const full = safeJoin(slug, relPath);
   return withNoteWrite(full, async () => {
     const { content } = await verifyAndLoadDoc(db, slug, relPath);
     const parsed = parseMarkdown(content);
     const sec = parsed.sections.find((s) => s.path === headingPath);
-    if (!sec) {
-      if (oldContent === "") {
-        return writeNote(db, slug, relPath, appendSection(content, headingPath, newContent));
+    if (replacing) {
+      if (!sec) {
+        throw sectionNotFound(relPath, headingPath, parsed.sections, "To add it as a new section, pass heading_path and content only.");
       }
-      throw httpError(
-        typeof oldContent === "string" && oldContent ? 409 : 400,
-        `section not found: ${headingPath} (pass old_content: "" to append it as a new section)`,
-      );
+      const matches = findMatches(sec.body, oldString);
+      if (!matches.length) {
+        // A miss means the model's copy of the section is off: show the real text so it can retry without a re-read.
+        const hint = missHint(sec.body, oldString, newString) ?? foundElsewhere(parsed.sections, headingPath, oldString);
+        throw httpError(
+          409,
+          [
+            `old_string not found in section '${headingPath}' of ${relPath}. It must match the current text exactly, including whitespace and indentation.`,
+            hint,
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+        );
+      }
+      if (matches.length > 1 && replaceAll !== true) {
+        throw httpError(
+          400,
+          `Found ${matches.length} matches for old_string in section '${headingPath}' of ${relPath}, but expected exactly one. Include more surrounding text to make it unique, or set replace_all: true to replace every occurrence`,
+        );
+      }
+      const selected = replaceAll === true ? matches : matches.slice(0, 1);
+      await writeNote(db, slug, relPath, replaceSectionBody(content, sec, replaceMatches(sec.body, selected, newString)));
+      return { path: relPath, section: headingPath, result: "replaced", count: selected.length };
+    }
+    if (typeof body !== "string") throw httpError(400, "content must be a string: the section's whole new body");
+    if (!sec) {
+      if (oldContent) {
+        throw sectionNotFound(relPath, headingPath, parsed.sections, "To add it as a new section, pass content without old_content.");
+      }
+      if (!headingPath) throw httpError(400, "cannot add a section without a heading: heading_path is the new section's title");
+      await writeNote(db, slug, relPath, appendSection(content, headingPath, body));
+      // A near-duplicate heading is nearly always a misspelt existing section.
+      const near = suggest(parsed.sections.map((s) => s.path), headingPath, 1)[0];
+      return {
+        path: relPath,
+        section: headingPath,
+        result: "appended",
+        ...(near ? { hint: `A similar section already exists: '${near}'. If that is the one you meant, edit it with old_string and new_string.` } : {}),
+      };
     }
     if (typeof oldContent !== "string") {
       throw httpError(
         400,
-        `old_content required: pass the exact current body of section '${headingPath}' from mindroot_read_note`,
+        `old_content required: pass the exact current body of section '${headingPath}' from read_note, or change part of it with old_string and new_string`,
       );
     }
     if (sec.body !== oldContent) {
       throw httpError(
         409,
-        `conflict: section '${headingPath}' in '${relPath}' changed since read (expected ${oldContent.length} chars, current ${sec.body.length}). Re-read the section and retry with its current body as old_content`,
+        `conflict: section '${headingPath}' in '${relPath}' changed since read (expected ${oldContent.length} chars, current ${sec.body.length}). Re-read the section and retry, or apply the change with old_string and new_string, which leaves every other line untouched`,
       );
     }
-    return writeNote(db, slug, relPath, replaceSectionBody(content, sec, newContent));
+    await writeNote(db, slug, relPath, replaceSectionBody(content, sec, body));
+    return { path: relPath, section: headingPath, result: "rewritten" };
   });
 }
 
@@ -256,7 +364,12 @@ export async function deleteMemory(db, slug, id) {
   const row = db
     .prepare("SELECT id FROM memories WHERE project_id = ? AND id = ?")
     .get(project.id, id);
-  if (!row) throw httpError(404, `memory not found: ${id}`);
+  if (!row) {
+    throw httpError(
+      404,
+      `memory not found: ${id} in project ${slug}. It was deleted already or belongs to another project; search again for current ids`,
+    );
+  }
   db.prepare("DELETE FROM embeddings WHERE owner_type = 'memory' AND owner_id = ?").run(id);
   db.prepare("DELETE FROM memories WHERE id = ?").run(id);
   return { deleted: id };
@@ -267,16 +380,17 @@ function scopedProject(db, slug) {
   return getProjectRow(db, slug).id;
 }
 
-function cleanLimit(limit) {
-  const n = Number(limit);
-  if (!Number.isFinite(n)) return 8;
+function cleanLimit(limit, fallback) {
+  const n = limit === undefined || limit === null ? NaN : Number(limit);
+  if (!Number.isFinite(n)) return fallback;
   return Math.min(Math.max(Math.floor(n), 1), 100);
 }
 
-export async function searchMemories(db, slug, query, limit) {
-  return hybridSearchMemories(db, scopedProject(db, slug), query, cleanLimit(limit));
-}
-
-export async function searchNotes(db, slug, query, limit) {
-  return hybridSearchNotes(db, scopedProject(db, slug), query, cleanLimit(limit));
+export async function search(db, slug, query, skillLimit, memoryLimit) {
+  if (!slug) throw httpError(400, "project is required");
+  if (typeof query !== "string" || !query.trim()) throw httpError(400, "query is required");
+  const projectId = scopedProject(db, slug);
+  if (!hasSearchable(db, projectId)) return [];
+  const qvec = await embedQuery(query);
+  return rankSearch(db, projectId, qvec, query, cleanLimit(skillLimit, 3), cleanLimit(memoryLimit, 6));
 }

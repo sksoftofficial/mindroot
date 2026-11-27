@@ -84,10 +84,6 @@ export async function backfillProjectVectors(db) {
   }
 }
 
-export async function searchMemories(db, projectId, query, limit = 8) {
-  return rankMemories(db, projectId, await embedQuery(query), query, limit);
-}
-
 export function rankMemories(db, projectId, qvec, query, limit = 8) {
   const rows = db
     .prepare(
@@ -107,7 +103,6 @@ export function rankMemories(db, projectId, qvec, query, limit = 8) {
       id: row.owner_id,
       text: row.mtext,
       target: row.target_path,
-      doc_title: null,
       score: cosine(qvec, vec),
       updated_at: row.updated_at,
     });
@@ -120,7 +115,7 @@ export function rankMemories(db, projectId, qvec, query, limit = 8) {
 
 export function rankSkills(db, projectId, qvec, query, limit = 8) {
   const rows = db.prepare(
-    `SELECT s.id, s.name, s.description, s.revision, s.updated_at, e.vec
+    `SELECT s.id, s.name, s.description, s.updated_at, e.vec
      FROM skills s LEFT JOIN skill_embeddings e ON e.skill_id = s.id
      WHERE s.project_id = ?`,
   ).all(projectId);
@@ -129,7 +124,7 @@ export function rankSkills(db, projectId, qvec, query, limit = 8) {
     const vec = row.vec && toFloat32(row.vec);
     byId.set(row.id, {
       kind: "skill", name: row.name, description: row.description,
-      revision: row.revision, updated_at: row.updated_at,
+      updated_at: row.updated_at,
       score: vec?.length === qvec.length ? cosine(qvec, vec) : 0,
     });
   }
@@ -179,52 +174,27 @@ function applyFts(db, projectId, query, byId) {
   }
 }
 
-export function searchNotes(db, projectId, query, limit = 8) {
-  return rankNotes(db, projectId, query, limit);
+function hasRows(db, table, projectId) {
+  return db.prepare(`SELECT 1 FROM ${table} WHERE project_id = ? LIMIT 1`).get(projectId) !== undefined;
 }
 
-export function rankNotes(db, projectId, query, limit = 8) {
-  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8);
-  if (!terms.length) return [];
-  const rows = db
-    .prepare(
-      `SELECT s.id, s.content, s.heading_path, s.updated_at,
-              d.rel_path, d.title AS dtitle
-       FROM sections s
-       JOIN docs d ON d.id = s.doc_id
-       WHERE d.project_id = $pid`,
-    )
-    .all({ pid: projectId });
+// Lets callers skip the query embedding for projects with nothing to search.
+export function hasSearchable(db, projectId) {
+  return hasRows(db, "skills", projectId) || hasRows(db, "memories", projectId);
+}
 
-  const hits = [];
-  for (const row of rows) {
-    const heading = row.heading_path.toLowerCase();
-    const content = (row.content ?? "").toLowerCase();
-    let matched = 0;
-    let headingMatched = false;
-    for (const term of terms) {
-      if (heading.includes(term)) headingMatched = true;
-      if (heading.includes(term) || content.includes(term)) matched++;
-    }
-    if (!matched) continue;
-    hits.push({
-      kind: "note_section",
-      id: row.id,
-      text: row.content?.slice(0, 300),
-      target: `${row.rel_path}::${row.heading_path}`,
-      doc_title: row.dtitle,
-      score: matched / terms.length + (headingMatched ? 0.25 : 0),
-      updated_at: row.updated_at,
-    });
-  }
-  hits.sort((a, b) => b.score - a.score || b.updated_at - a.updated_at);
-  return hits.slice(0, limit);
+// Skills come first, then memories; each kind is ranked on its own scale.
+export function rankSearch(db, projectId, qvec, query, skillLimit = 3, memoryLimit = 6) {
+  return [
+    ...(hasRows(db, "skills", projectId) ? rankSkills(db, projectId, qvec, query, skillLimit) : []),
+    ...(hasRows(db, "memories", projectId) ? rankMemories(db, projectId, qvec, query, memoryLimit) : []),
+  ];
 }
 
 function rank(byId, limit) {
-  const scored = [...byId.values()].map((h) => ({
-    ...h,
-    score: h.score * 0.75 + (h.fts ?? 0) * 0.25,
+  const scored = [...byId.values()].map(({ fts, ...hit }) => ({
+    ...hit,
+    score: hit.score * 0.75 + (fts ?? 0) * 0.25,
   }));
   scored.sort((a, b) => b.score - a.score);
   return scored.slice(0, limit);

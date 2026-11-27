@@ -113,7 +113,8 @@ url = "https://example.com/mcp" # keep me
   assert.ok(first.includes('model = "gpt-5-codex"'));
   assert.ok(first.includes('url = "https://example.com/mcp" # keep me'));
   const config = parseToml(first);
-  assert.deepEqual(config.mcp_servers.mindroot, {
+  // The parser returns null-prototype objects; compare the values, not the prototypes.
+  assert.deepEqual(JSON.parse(JSON.stringify(config.mcp_servers.mindroot)), {
     url: "http://127.0.0.1:8765/mcp",
     http_headers: { Authorization: "Bearer test-only-key" },
   });
@@ -179,7 +180,8 @@ test("both clients replace marked policies and preserve surrounding instructions
   const suffix = "\nCustom footer without a trailing newline";
   const old = "<!-- mindroot:start -->\nOld policy\n<!-- mindroot:end -->";
   for (const configure of [(d) => configureClaude(cfg, d), (d) => configureCodex(cfg, d)]) {
-    const agentsPath = path.join(dir, "AGENTS.md");
+    // Each client names its instructions file differently (CLAUDE.md, AGENTS.md), so ask it.
+    const { agentsPath } = configure(dir);
     await fs.writeFile(agentsPath, prefix + old + suffix);
     configure(dir);
     assert.equal(await fs.readFile(agentsPath, "utf8"), prefix + policy + suffix);

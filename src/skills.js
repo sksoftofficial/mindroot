@@ -1,7 +1,7 @@
 import { validSlug, ensureProject, getProjectRow, httpError } from "./indexer.js";
-import { embedDoc, embedQuery } from "./embedder.js";
+import { didYouMean, listing } from "./suggest.js";
+import { embedDoc } from "./embedder.js";
 import { ONNX_MODEL_ID } from "./paths.js";
-import { rankSkills } from "./search.js";
 
 function validateProject(slug) {
   if (!slug) throw httpError(400, "project is required");
@@ -22,6 +22,18 @@ function validateRevision(revision, minimum) {
 
 function findSkill(db, projectId, name) {
   return db.prepare("SELECT * FROM skills WHERE project_id = ? AND name = ?").get(projectId, name);
+}
+
+// The skill list doubles as the map of what exists instead.
+function skillNotFound(db, project, name) {
+  const names = db.prepare("SELECT name FROM skills WHERE project_id = ? ORDER BY name").all(project.id).map((r) => r.name);
+  return httpError(
+    404,
+    [
+      `skill not found: ${name}.${didYouMean(names, name)}`,
+      names.length ? listing("Skills", names) : "This project has no skills yet; create one with save_skill.",
+    ].join(" "),
+  );
 }
 
 function summary(row) {
@@ -48,11 +60,16 @@ export function readSkill(db, slug, name, revision) {
   validateRevision(revision, 1);
   const project = getProjectRow(db, slug);
   const current = findSkill(db, project.id, name);
-  if (!current) throw httpError(404, `skill not found: ${name}`);
+  if (!current) throw skillNotFound(db, project, name);
   const row = revision === undefined ? current : db.prepare(
     "SELECT description, content, revision, saved_at AS updated_at FROM skill_revisions WHERE skill_id = ? AND revision = ?",
   ).get(current.id, revision);
-  if (!row) throw httpError(404, `skill revision not found: ${name}@${revision}`);
+  if (!row) {
+    throw httpError(
+      404,
+      `skill revision not found: ${name}@${revision}. It has ${current.revision} revision${current.revision === 1 ? "" : "s"}; read_skill without revision returns the latest`,
+    );
+  }
   return { ...summary({ ...current, ...row }), content: row.content, current_revision: current.revision };
 }
 
@@ -70,7 +87,10 @@ export async function saveSkill(db, slug, name, description, content, expectedRe
   const previous = project && findSkill(db, project.id, name);
   const previousRevision = previous?.revision ?? 0;
   if (expectedRevision !== undefined && expectedRevision !== previousRevision) {
-    throw httpError(409, "skill changed; read the latest revision before saving");
+    throw httpError(
+      409,
+      `skill changed since it was read (expected revision ${expectedRevision}, current ${previousRevision}). Read it again with read_skill and retry with its current_revision as expected_revision`,
+    );
   }
   if (previous?.description === description && previous.content === content) {
     return { ...summary(previous), unchanged: true };
@@ -86,7 +106,10 @@ export async function saveSkill(db, slug, name, description, content, expectedRe
     const target = currentProject ?? ensureProject(db, slug);
     const current = findSkill(db, target.id, name);
     if ((current?.revision ?? 0) !== previousRevision || current?.id !== previous?.id) {
-      throw httpError(409, "skill changed; read the latest revision before saving");
+      throw httpError(
+        409,
+        "skill changed while saving: another write landed first. Read it again with read_skill and retry with its current_revision as expected_revision",
+      );
     }
     const now = Date.now();
     const revision = previousRevision + 1;
@@ -118,16 +141,6 @@ export function deleteSkill(db, slug, name) {
   validateName(name);
   const project = getProjectRow(db, slug);
   const result = db.prepare("DELETE FROM skills WHERE project_id = ? AND name = ?").run(project.id, name);
-  if (!result.changes) throw httpError(404, `skill not found: ${name}`);
+  if (!result.changes) throw skillNotFound(db, project, name);
   return { deleted: name };
-}
-
-export async function searchSkills(db, slug, query, limit = 8) {
-  validateProject(slug);
-  if (typeof query !== "string" || !query.trim()) throw httpError(400, "query is required");
-  const project = getProjectRow(db, slug);
-  const n = Number(limit);
-  const count = Number.isFinite(n) ? Math.min(Math.max(Math.floor(n), 1), 100) : 8;
-  if (!db.prepare("SELECT 1 FROM skills WHERE project_id = ? LIMIT 1").get(project.id)) return [];
-  return rankSkills(db, project.id, await embedQuery(query), query, count);
 }

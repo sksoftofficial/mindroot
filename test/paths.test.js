@@ -1,4 +1,4 @@
-import { test, beforeEach, afterEach } from "node:test";
+import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -6,14 +6,19 @@ import path from "node:path";
 
 let dir;
 let paths;
-beforeEach(async () => {
+before(async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), "mindroot-paths-"));
   process.env.MINDROOT_DIR = dir;
+  // Paths are captured when the module first loads, so one directory has to serve the whole file.
   paths = await import("../src/paths.js");
 });
-afterEach(async () => {
+after(async () => {
   delete process.env.MINDROOT_DIR;
   await fs.rm(dir, { recursive: true, force: true });
+});
+beforeEach(async () => {
+  // Every test starts without a configuration; one that needs a stored key writes its own.
+  await fs.rm(path.join(dir, "config.json"), { force: true });
 });
 
 test("ensureConfig generates the key once and keeps it stable across runs", async () => {

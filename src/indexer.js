@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { NOTES_DIR } from "./paths.js";
 import { parseMarkdown, docTitle } from "./markdown.js";
+import { didYouMean, listing } from "./suggest.js";
 
 export const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
 
@@ -130,12 +131,24 @@ export async function verifyAndLoadDoc(db, slug, relPath) {
   let content;
   try {
     content = await fs.readFile(full, "utf8");
-  } catch {
+  } catch (err) {
+    // Only a missing file is a missing note; a real I/O error must not masquerade as one.
+    if (err.code !== "ENOENT") throw err;
     const doc = db
       .prepare("SELECT id FROM docs WHERE project_id = ? AND rel_path = ?")
       .get(project.id, relPath);
     if (doc) await removeDocRows(db, doc.id);
-    throw httpError(404, `note not found: ${relPath}`);
+    const paths = db
+      .prepare("SELECT rel_path FROM docs WHERE project_id = ? ORDER BY rel_path")
+      .all(project.id)
+      .map((r) => r.rel_path);
+    throw httpError(
+      404,
+      [
+        `note not found: ${relPath} in project ${slug}.${didYouMean(paths, relPath)}`,
+        paths.length ? listing("Notes", paths) : "It has no notes yet; create one with save_note.",
+      ].join(" "),
+    );
   }
   const stat = await fs.stat(full);
   const hash = sha256(content);
@@ -151,7 +164,15 @@ export async function verifyAndLoadDoc(db, slug, relPath) {
 export function getProjectRow(db, slug) {
   if (!validSlug(slug)) throw httpError(400, `invalid project slug: ${slug}`);
   const row = db.prepare("SELECT * FROM projects WHERE slug = ?").get(slug);
-  if (!row) throw httpError(404, `unknown project: ${slug}`);
+  if (!row) {
+    const slugs = db.prepare("SELECT slug FROM projects ORDER BY slug").all().map((r) => r.slug);
+    throw httpError(
+      404,
+      `unknown project: ${slug}.${
+        didYouMean(slugs, slug) || (slugs.length ? " Call search_projects or list_projects for every slug." : " No projects exist yet; one is created by the first save.")
+      }`,
+    );
+  }
   return row;
 }
 

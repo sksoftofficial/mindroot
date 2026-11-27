@@ -121,11 +121,12 @@ test("save_note create works without old_content but rejects old_content for a n
   assert.match(err, /does not exist yet/);
 });
 
-test("update_section append requires old_content: \"\" and rejects a non-empty mismatch", async () => {
-  await callOk("update_section", { project: "p", path: "fresh.md", heading_path: "New", old_content: "", content: "brand" });
+test("update_section adds a missing section from content alone and rejects a stale body for one that does not exist", async () => {
+  const appended = await callOk("update_section", { project: "p", path: "fresh.md", heading_path: "New", content: "brand" });
+  assert.deepEqual(appended, { path: "fresh.md", section: "New", result: "appended" });
   assert.equal(await readBodyOf("fresh.md", "New"), "brand");
   const err = await callErr("update_section", { project: "p", path: "fresh.md", heading_path: "Gone", old_content: "expected body", content: "x" });
-  assert.match(err, /section not found: Gone/);
+  assert.match(err, /section not found: 'Gone' in fresh\.md\. Sections: New\. To add it as a new section, pass content without old_content\./);
 });
 
 test("a failed conflict write leaves the file byte-identical on disk", async () => {

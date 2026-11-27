@@ -1,10 +1,7 @@
 #!/usr/bin/env node
 
-import { init } from "../src/commands/init.js";
-import { start, stop, restart, status } from "../src/commands/start.js";
-import { projects, searchCmd, saveMemoryCmd, memoriesCmd, notesCmd } from "../src/commands/human.js";
+import { call, tools } from "../src/commands/mcp.js";
 import { dashboard } from "../src/commands/dashboard.js";
-import { install } from "../src/commands/install.js";
 
 const [command, ...rest] = process.argv.slice(2);
 
@@ -18,13 +15,13 @@ Usage:
   mindroot restart                       Restart the service (stop + start)
   mindroot status                        Show whether the service is running
   mindroot dashboard                     Open the dashboard in your browser
-  mindroot projects                      List projects
-  mindroot notes --project <slug> [path] List notes (or show one)
-  mindroot memories --project <slug>     List memories
-  mindroot save-memory <text> --project <slug> [--link "note.md::Heading"]
-  mindroot search "query" --project <slug> [--limit N]
+  mindroot call <tool> ['<json arguments>' | -]
+                                         Call a tool exactly as a model does: same endpoint, same arguments, same text back
+  mindroot tools [<name>] [--pretty]     Print the tool catalog the model receives, as the service sends it
 `;
 
+// The service commands load below, on demand: they pull in the database driver, whose startup
+// warning must not land on `call` and `tools`, where the CLI's output is the tool's output.
 async function main() {
   switch (command) {
     case undefined:
@@ -33,29 +30,28 @@ async function main() {
     case "help":
       return console.log(usage);
     case "init":
-      return init();
+      return (await import("../src/commands/init.js")).init();
     case "install":
-      return install(rest);
+      return (await import("../src/commands/install.js")).install(rest);
     case "start":
-      return start(rest);
+      return (await import("../src/commands/start.js")).start(rest);
     case "stop":
-      return stop();
+      return (await import("../src/commands/start.js")).stop();
     case "restart":
-      return restart();
+      return (await import("../src/commands/start.js")).restart();
     case "status":
-      return status();
+      return (await import("../src/commands/start.js")).status();
     case "dashboard":
       return dashboard();
-    case "projects":
-      return projects();
-    case "notes":
-      return notesCmd(rest);
-    case "memories":
-      return memoriesCmd(rest);
-    case "save-memory":
-      return saveMemoryCmd(rest);
-    case "search":
-      return searchCmd(rest);
+    case "call": {
+      // The text is what the model would read; a failed tool call goes to stderr and sets the exit code.
+      const out = await call(rest);
+      (out.ok ? process.stdout : process.stderr).write(out.text + "\n");
+      if (!out.ok) process.exitCode = 1;
+      return;
+    }
+    case "tools":
+      return console.log(await tools(rest));
     default:
       console.log(`unknown command: ${command}\n\n${usage}`);
       process.exit(1);

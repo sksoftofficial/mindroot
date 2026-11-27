@@ -46,6 +46,9 @@ function writeBoth(configPath, originalConfig, updatedConfig, agentsPath, agents
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.mkdirSync(path.dirname(agentsPath), { recursive: true });
   if (updatedConfig !== originalConfig) fs.writeFileSync(configPath, updatedConfig, { mode: 0o600 });
+  // writeFileSync's mode only applies to a new file, and the config now holds the API key:
+  // a pre-existing file must not stay group- or world-readable.
+  if (process.platform !== "win32" && fs.statSync(configPath).mode & 0o077) fs.chmodSync(configPath, 0o600);
   if (updatedAgents !== agents) fs.writeFileSync(agentsPath, updatedAgents);
   return { configPath, agentsPath };
 }
@@ -152,7 +155,10 @@ export function configureCodex(cfg, configDir) {
   }
   agents ??= fs.existsSync(basePath) ? fs.readFileSync(basePath, "utf8") : "";
 
+  // patch() takes the whole document to end up with, not a partial update: leaving the other
+  // root keys out would delete them from the user's config.
   const updatedConfig = patchToml(originalConfig, {
+    ...config,
     mcp_servers: {
       ...config.mcp_servers,
       mindroot: {

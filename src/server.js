@@ -124,7 +124,9 @@ async function handleApi(req, res, url, db) {
       throw methodNotAllowed();
     }
     if (parts[3] === "docs") {
-      if (req.method === "GET") return sendJson(res, 200, await core.listDocs(db, slug));
+      if (req.method === "GET") {
+        return sendJson(res, 200, await core.listDocs(db, slug, url.searchParams.get("path") ?? undefined));
+      }
       throw methodNotAllowed();
     }
     if (parts[3] === "doc") {
@@ -145,7 +147,7 @@ async function handleApi(req, res, url, db) {
         return sendJson(
           res,
           200,
-          await core.updateSection(db, slug, body.path, body.heading_path, body.old_content, body.content),
+          await core.updateSection(db, slug, body.path, body.heading_path, body),
         );
       }
       throw methodNotAllowed();
@@ -166,21 +168,8 @@ async function handleApi(req, res, url, db) {
 
   if (parts[1] === "search" && req.method === "POST") {
     const body = await readJson(req);
-    const limit = body.limit ?? 8;
-    let hits;
-    if (body.kind === "memories") {
-      hits = await core.searchMemories(db, body.project, body.query, limit);
-    } else if (body.kind === "notes") {
-      hits = await core.searchNotes(db, body.project, body.query, limit);
-    } else if (body.kind === "skills") {
-      hits = await core.searchSkills(db, body.project, body.query, limit);
-    } else {
-      const [memories, notes] = await Promise.all([
-        core.searchMemories(db, body.project, body.query, limit),
-        core.searchNotes(db, body.project, body.query, limit),
-      ]);
-      hits = [...memories, ...notes].sort((a, b) => b.score - a.score).slice(0, limit);
-    }
+    if (body.kind !== undefined) throw badRequest("kind is no longer supported; search returns skills and memories");
+    const hits = await core.search(db, body.project, body.query, body.skills, body.memories ?? body.limit);
     return sendJson(res, 200, hits);
   }
 

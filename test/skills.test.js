@@ -96,7 +96,7 @@ test("invalid input and stale revisions fail before embedding or writing", async
   await assert.rejects(save(db, "alpha", "add-api-route", description, content, 2), { status: 409 });
   assert.throws(() => core.readSkill(db, "alpha", "add-api-route", 0), { status: 400 });
   assert.throws(() => core.readSkill(db, "alpha", "add-api-route", 20), { status: 404 });
-  await assert.rejects(core.searchSkills(db, "alpha", null), { status: 400 });
+  await assert.rejects(core.search(db, "alpha", null), { status: 400 });
 });
 
 test("embedding and database failures leave no partial skill, history, index, or project", async (t) => {
@@ -166,7 +166,7 @@ test("same names are project-specific; rename preserves skills and deletion casc
   assert.throws(() => core.readSkill(db, "alpha", "add-api-route"), { status: 404 });
   core.deleteSkill(db, "renamed", "add-api-route");
   assert.throws(() => core.deleteSkill(db, "renamed", "add-api-route"), { status: 404 });
-  assert.deepEqual(await core.searchSkills(db, "renamed", "add API route"), []);
+  assert.deepEqual(await core.search(db, "renamed", "add API route"), []);
   for (const table of ["skills", "skill_revisions", "skill_embeddings", "skills_fts"]) {
     assert.equal(db.prepare(`SELECT COUNT(*) n FROM ${table}`).get().n, 1);
   }
@@ -207,14 +207,20 @@ test("MCP dispatches skill reads, updates, conflicts, validation, search, and de
   const stale = await call(db, "save_skill", { project: "alpha", name: "add-api-route", description, content, expected_revision: 0 });
   assert.equal(stale.body.result.isError, true);
   assert.match(stale.body.result.content[0].text, /skill changed/);
-  for (const name of ["search_skills", "read_skill", "save_skill", "delete_skill"]) {
+  for (const name of ["list_skills", "search", "read_skill", "save_skill", "delete_skill"]) {
     const invalid = await call(db, name, {});
     assert.equal(invalid.body.result.isError, true);
     assert.match(invalid.body.result.content[0].text, /project is required/);
   }
+  const listed = JSON.parse((await call(db, "list_skills", { project: "alpha" })).body.result.content[0].text);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].name, "add-api-route");
+  assert.equal(listed[0].description, description);
+  assert.equal(listed[0].content, undefined);
   const deleted = await call(db, "delete_skill", { project: "alpha", name: "add-api-route" });
   assert.equal(JSON.parse(deleted.body.result.content[0].text).deleted, "add-api-route");
-  const empty = await call(db, "search_skills", { project: "alpha", query: "API route" });
+  assert.deepEqual(JSON.parse((await call(db, "list_skills", { project: "alpha" })).body.result.content[0].text), []);
+  const empty = await call(db, "search", { project: "alpha", query: "API route" });
   assert.deepEqual(JSON.parse(empty.body.result.content[0].text), []);
 });
 
@@ -246,8 +252,12 @@ test("REST exposes authenticated skill summaries, content, conflicts, search, an
   assert.equal(conflict.status, 409);
   assert.equal((await fetch(base + route, { method: "DELETE", headers })).status, 200);
   const empty = await fetch(base + "/api/search", {
-    method: "POST", headers, body: JSON.stringify({ project: "alpha", query: "API route", kind: "skills" }),
+    method: "POST", headers, body: JSON.stringify({ project: "alpha", query: "API route" }),
   });
   assert.deepEqual(await empty.json(), []);
+  const retired = await fetch(base + "/api/search", {
+    method: "POST", headers, body: JSON.stringify({ project: "alpha", query: "API route", kind: "skills" }),
+  });
+  assert.equal(retired.status, 400);
   assert.equal((await fetch(base + route, { headers })).status, 404);
 });

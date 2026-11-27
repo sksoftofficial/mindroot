@@ -13,23 +13,25 @@ Mindroot is a tiny Node.js service that gives your AI agents project-scoped hybr
 
 - **Notes** (Layer 2): human-editable markdown files under `~/.mindroot/notes/<project>/`, parsed into heading-addressable sections such as `Overview::API`. The unit of storage.
 - **Memories** (Layer 1): short, retrieval-optimized texts that stand alone or point into a note or section via `target_path`. The unit of retrieval.
-- **Search**: memories are the semantic index — hybrid ranking of cosine similarity (0.75) over local embeddings plus BM25 keyword search (0.25) through SQLite FTS5. Note sections use literal case-insensitive string matching. All content search is strictly project-scoped; project discovery uses its own fuzzy slug search with slug embeddings and token overlap.
+- **Search**: memories are the semantic index — one `search` call returns the top matching skills and then memories, each ranked by cosine similarity (0.75) over local embeddings plus BM25 keyword search (0.25) through SQLite FTS5. Note sections are read through the sections memories point at. All content search is strictly project-scoped; project discovery uses its own fuzzy slug search with slug embeddings and token overlap.
 - **Skills**: project-specific Markdown procedures stored in SQLite with stable names and revision history. Skill names and descriptions have their own hybrid search index; agents load the full instructions only when a match is relevant. Saving a skill indexes it automatically, without creating memories or embedding the full procedure.
 
 ## Features
 
 - **Two-layer memory** — markdown notes for depth, short memories for recall, linked via heading paths.
 - **Local embeddings** — 768-dimensional q8 embeddings from `onnx-community/embeddinggemma-300m-ONNX` via transformers.js, computed fully offline and cached under `~/.mindroot/models`.
-- **Hybrid search** — semantic + BM25 ranking over memories, literal string matching over note sections, fuzzy project-name matching across projects.
+- **Hybrid search** — semantic + BM25 ranking over memories and skill summaries in one call, fuzzy project-name matching across projects.
 - **Project skills** — agents discover and apply saved procedures, then automatically capture or improve verified procedures through the skills policy below.
-- **MCP server** — JSON-RPC endpoint at `/mcp` with 16 project/memory/note/skill tools for agents.
+- **MCP server** — JSON-RPC endpoint at `/mcp` with 15 project/memory/note/skill tools for agents.
 - **REST API** — the same operations over `POST/GET/PUT/DELETE /api/*` for scripts and integrations.
 - **Dashboard** — web UI at `/` for browsing notes, memories, and skills, editing Markdown, and inspecting skill revisions.
-- **CLI** — init, start/stop/restart/status, and human-readable browsing commands.
+- **CLI** — `call` runs any tool exactly as a model does, `tools` prints the catalog models receive, plus service management.
 - **Background service** — `mindroot start` daemonizes, writes a pidfile, and waits until healthy; `stop` and `restart` manage it.
 - **Self-healing reads** — note reads verify a stored content hash and silently re-index files edited externally.
-- **Surgical edits** — `update_section` splices only the targeted heading's line range, leaving the rest of the file byte-identical.
-- **Link cleanup** — deleting a note clears memories linked to its exact path or one of its heading paths.
+- **Surgical edits** — `update_section` replaces exact text inside one section (`old_string` → `new_string`, unique unless `replace_all`); a miss writes nothing and reports the closest current lines.
+- **Context budget** — MCP results carry only what an agent can act on: writes return a receipt instead of the note, whole-note reads over 8,000 characters come back as an outline with section sizes, and oversize listings drop detail. The REST API returns full records.
+- **Errors that point forward** — every not-found or misuse names what exists instead (did-you-mean for projects, notes, sections, and skills) and which call to make next.
+- **Link cleanup** — deleting a note unlinks memories that pointed at its path or one of its sections, and reports how many.
 - **Auto-created projects** — any write to a new project slug creates it; no cwd detection, no disk scanning, no cross-project content search.
 - **Local-first storage** — one SQLite database (`node:sqlite`, WAL mode, FTS5) plus plain markdown files you own.
 - **Security** — constant-time Bearer API-key auth for every `/api` and `/mcp` request, server-side path-traversal and slug validation, localhost-only by default.
@@ -105,49 +107,41 @@ Add this policy to your agent's instructions:
 <!-- mindroot:start -->
 # Agent memory policy (mindroot)
 
-Use mindroot MCP tools as persistent memory for durable facts about the user and each project. Keep it compact; it is not a scratchpad.
+Mindroot holds what earlier sessions learned about the user and each project. Keep it compact: it is memory, not a scratchpad.
 
-## Project memory
+## Look up first
 
-- Resolve the project once with `search_projects` or `list_projects` and reuse its slug.
-- Call `search_memories` when starting a new task or investigating a new topic, then `read_note` the relevant linked notes. Reuse notes already in context; repeat lookups only when more information or refreshed context is needed.
-- Consult memory before exploring source. If relevant notes are missing or contradict reality, inspect source and correct stale notes.
-- Project content tools need a project slug. A project is created automatically on first write.
+- On any non-trivial task or new topic, `search` before you explore the source, then follow only the hits that matter: a skill, or the note section behind a memory.
+- Reuse what is already in context. When memory lacks the answer or has gone stale, read the source and correct what was wrong.
+- Writing to a new project slug creates the project.
 
-## Notes vs memories
+## Save what cost you context
 
-Notes are storage; memories are the retrieval index into them. They work as a pair:
+Save a fact when a later session would otherwise have to find it again:
 
-- **Memories** (`save_memory`, `delete_memory`) — short, standalone atomic facts ("where email delivery lives", "never migrate during business hours"), optionally linked via `target_path` ("note.md::Heading"). The semantic search layer: `search_memories` ranks hybrid (embeddings + keywords). No listing tool; hits carry the ids for `delete_memory`. When in doubt, save a memory.
-- **Notes** (`save_note`, `update_section`, `read_note`, `delete_note`) — structured markdown docs parsed into heading-addressable sections. `read_note` without args returns full content plus the section list; with `section` ("Audit logging::API") returns only that section's body — prefer section reads when you don't need the whole note. `update_section` takes the same heading paths; run `read_note`/`list_notes` first and copy exact paths. `search_notes` is a literal case-insensitive string search over section text — a fallback for exact keywords/identifiers, not semantic search.
+- A file you had to search for: save its path and what lives in it, so the next session opens it directly.
+- An understanding pieced together from several files: save the summary, so the next session reads one section instead of five files.
+- A command, config value, convention or gotcha you had to discover, above all one that cost a failed attempt.
 
-After writing or updating a notable note section, also save 1–3 memories pointing at it (`target_path`) so future searches surface it — one per key fact a future agent would search for. If a memory stands alone (no note worth writing), that's fine too. Dedupe by searching first, then deleting stale hits — never stack near-copies.
+Never save what only matters to this task: task history, reasoning trails, rejected alternatives, dated recaps, logs, speculation, secrets.
 
-Notes read like compact index cards: one sentence on what the feature is, then the files, entry points, and data flow needed to work on it later — enough to answer "where is this implemented?" without reading source. Keep one feature per note under keyword-rich headings (`## Model`, `## API`, `## Gotchas`, …), plus standard cross-cutting notes: `overview.md`, `conventions.md` (patterns shared across features), `commands.md`, `gotchas.md`.
+## Notes and memories
 
-## What to save
+- Search covers memories and skill summaries only; notes are found through the memories that point at them. After writing a note section, save 1–3 memories restating its key facts, each pointing at it.
+- Notes are index cards: one sentence on what the feature is, then the files, entry points and data flow needed to work on it without re-reading the source. One feature per note, under keyword-rich headings (`## Model`, `## API`, `## Gotchas`), plus `overview.md`, `conventions.md`, `commands.md` and `gotchas.md`.
+- Bullets are standalone present-tense facts with file anchors (`models/AuditLog.jsx` defines model `AuditLog` in collection `auditlog`), not "we decided X today".
 
-Facts that improve future navigation, implementation, debugging, or verification: structure and key files, config values, frameworks/services, build/test/deploy commands, conventions, recurring bugs and gotchas.
+## Keep it current
 
-Never save: task history, reasoning trails, rejected alternatives, dated recaps, secrets, logs, or speculation.
-
-Write bullets as standalone present-tense facts with file anchors (`models/AuditLog.jsx` defines model `AuditLog` in collection `auditlog`). Not "we decided X today".
-
-After work that changes a durable fact, update the smallest relevant note section — plus linked memories for its key facts — automatically before your final response, no confirmation needed. Notes stay compact: merge overlapping bullets, drop stale ones.
-
-## Project skills
-
-Skills store reusable procedures for recurring work in this project: notes and memories hold facts, skills hold how to do a task.
-
-- Call `search_skills` once before a non-trivial multi-step task; skip simple edits, straightforward questions, and work already clear from context. Reuse skills already loaded; if nothing fits, proceed normally.
-- After finishing a verified multi-step procedure that is not already captured, save or improve its skill automatically before responding — the reusable procedure, not a task recap, an issue-specific fix, or an unverified approach.
-- Structure content as **When to use**, **Prerequisites**, **Procedure**, **Success criteria**, and **Pitfalls**; reference notes or source instead of duplicating facts, and correct skills that no longer match project behavior.
+- Before your final response, write back anything durable you learned or changed: update the smallest relevant section, then its memories. No confirmation needed.
+- Search before saving; update or delete a near-copy or a stale fact instead of adding beside it.
+- A multi-step procedure you verified and may repeat becomes a skill: the reusable steps, not a recap of this task.
 <!-- mindroot:end -->
 ```
 
 ## Using skills
 
-Automatic skill management is driven by the agent policy: the agent searches once before starting non-trivial work and captures verified procedures after finishing it. Mindroot stores and retrieves procedures; it does not watch conversations or execute skills itself. Copy the policy above (also available in `INSTRUCTIONS.md`) into your agent's instructions.
+Automatic skill management is driven by the agent policy: the agent searches once when a task or topic starts and captures verified procedures after finishing them. Mindroot stores and retrieves procedures; it does not watch conversations or execute skills itself. Copy the policy above (also available in `INSTRUCTIONS.md`) into your agent's instructions.
 
 For example, an agent can create a skill with `save_skill`:
 
@@ -161,15 +155,15 @@ For example, an agent can create a skill with `save_skill`:
 }
 ```
 
-When a saved procedure would help with a later API task, call `search_skills` with `{ "project": "my-project", "query": "add an API endpoint" }`, then `read_skill` with a relevant returned name. Search returns only names, descriptions, revisions, timestamps, and scores.
+When a saved procedure would help with a later API task, call `search` with `{ "project": "my-project", "query": "add an API endpoint" }`, then `read_skill` with a relevant returned name. Skill hits carry names, descriptions, timestamps, and scores.
 
 To improve a skill, read its latest version and save under the same name with that `expected_revision`. Each changed save preserves a revision; identical saves are a no-op. A stale or concurrent save returns a conflict so the agent can reread and reconcile. Use `read_skill` with `revision` to inspect an older version; to restore it, save that content using the latest revision as `expected_revision`. Deleting a skill removes all its revisions and index entries.
 
-Skills are available through MCP, REST, and the dashboard. The dashboard lists saved skills and supports reading, editing, viewing revision history, and deletion. CLI content commands cover notes and memories. After updating an existing installation, restart mindroot to create the skill tables and reconnect your MCP client to refresh its tool list.
+Skills are available through MCP, REST, and the dashboard. The dashboard lists saved skills and supports reading, editing, viewing revision history, and deletion. CLI content commands cover notes, memories, and search. After updating an existing installation, restart mindroot to create the skill tables and reconnect your MCP client to refresh its tool list.
 
 ## CLI
 
-CLI output is human-readable; agents should use MCP tools.
+The CLI drives the same tools a model does. `mindroot call` sends one tool call to the running service over its MCP endpoint, with the arguments object exactly as you write it, and prints the text the model receives; a failed call prints the model's error message on stderr and exits 1. `mindroot tools` prints the catalog the service sends to models, fetched from the service itself so it cannot drift.
 
 | Command | Description |
 |---|---|
@@ -180,11 +174,17 @@ CLI output is human-readable; agents should use MCP tools.
 | `mindroot restart` | Restart the service (stop + start) |
 | `mindroot status` | Show whether the service is running |
 | `mindroot dashboard` | Open the dashboard in your browser |
-| `mindroot projects` | List projects with counts |
-| `mindroot notes --project <slug> [path]` | List notes, or print one |
-| `mindroot memories --project <slug>` | List memories |
-| `mindroot save-memory "<text>" --project <slug> [--link "note.md::Heading"]` | Save a memory |
-| `mindroot search "<query>" --project <slug> [--limit N]` | Search memories + notes |
+| `mindroot call <tool> ['<json arguments>' \| -]` | Call a tool with the same arguments a model would pass; `-` reads them from stdin |
+| `mindroot tools [<name>] [--pretty]` | Print the tool catalog exactly as the service sends it |
+
+```sh
+mindroot call search '{"project":"my-project","query":"add an API endpoint"}'
+mindroot call update_section - <<'JSON'
+{ "project": "my-project", "path": "conventions.md", "heading_path": "Code",
+  "old_string": "the exact text to replace", "new_string": "the replacement" }
+JSON
+mindroot tools update_section --pretty
+```
 
 ## MCP tools
 
@@ -193,21 +193,22 @@ Tool names on the wire are unprefixed; MCP clients may display them with a `mind
 | Tool | Params | Purpose |
 |---|---|---|
 | `list_projects` | — | List projects with note/memory/skill counts |
-| `search_projects` | `query` | Fuzzy-find a project by name (semantic + token overlap) |
+| `search_projects` | `query` | Fuzzy-find a project by name (semantic + token overlap); at most 8 slugs |
 | `rename_project` | `project*`, `new_slug*` | Rename a project; moves notes and preserves memories and indexes |
-| `search_memories` | `project*`, `query`, `limit?` | Hybrid search over memories (hits carry ids) |
-| `search_notes` | `project*`, `query`, `limit?` | Literal string search over note sections (fallback to memories' semantic search) |
+| `search` | `project*`, `query`, `skills?`, `memories?` | Hybrid search over skill summaries and memories in one call: top skills first, then memories (defaults 3 and 6) |
 | `save_memory` | `project*`, `text`, `target_path?` | Save a memory, optionally linked to a note/section |
 | `delete_memory` | `project*`, `id` | Delete a memory by id |
-| `list_notes` | `project*` | List notes with section paths |
-| `read_note` | `project*`, `path`, `section?` | Full note content, or one section's body via `section` (hash-verified, auto-reindexed) |
-| `save_note` | `project*`, `path`, `content` | Create/overwrite a note |
-| `update_section` | `project*`, `path`, `heading_path`, `content` | Replace one section body, or append the section when missing |
-| `delete_note` | `project*`, `path` | Delete a note (clears its linked memories) |
-| `search_skills` | `project*`, `query`, `limit?` | Hybrid search over skill names and descriptions; returns summaries |
+| `list_notes` | `project*`, `path?` | List notes with section paths; with `path`, one note's sections with their sizes |
+| `read_note` | `project*`, `path`, `section?` | One section's body via `section`, or the whole note (hash-verified, auto-reindexed); notes over 8,000 characters return an outline instead |
+| `save_note` | `project*`, `path`, `content`, `old_content?` | Create a note, or overwrite one when `old_content` matches its current content; returns a receipt |
+| `update_section` | `project*`, `path`, `heading_path`, `old_string`+`new_string`, `replace_all?` or `content`, `old_content?` | Search/replace exact text inside one section (unique unless `replace_all`), or set/add the whole section body; returns a receipt |
+| `delete_note` | `project*`, `path` | Delete a note; unlinks its memories and reports how many |
+| `list_skills` | `project*` | List a project's skills with names, descriptions, and revisions |
 | `read_skill` | `project*`, `name`, `revision?` | Read current instructions or a historical revision |
 | `save_skill` | `project*`, `name`, `description`, `content`, `expected_revision?` | Create/update and index a skill; preserve history; use revision 0 for create-only |
 | `delete_skill` | `project*`, `name` | Delete a skill, its history, and its index |
+
+MCP results are trimmed for context: no timestamps, scores, or internal ids, and a write never echoes what was written. Errors say what to call instead, with did-you-mean for a misspelt project, note, section, or skill.
 
 ## REST API
 
@@ -220,14 +221,14 @@ Same operations as MCP, for scripts and integrations. All `/api/*` routes (and `
 | `POST` | `/api/projects` | Create project `{ slug }` |
 | `GET` | `/api/projects/:slug` | Project detail with docs, memories, and skill summaries |
 | `DELETE` | `/api/projects/:slug` | Delete a project |
-| `GET` | `/api/projects/:slug/docs` | List notes |
-| `GET/PUT/DELETE` | `/api/projects/:slug/doc?path=` | Read (optionally `&section=`), write, or delete one note |
-| `POST` | `/api/projects/:slug/sections` | Update one section `{ path, heading_path, content }` |
+| `GET` | `/api/projects/:slug/docs` | List notes; with `?path=`, one note's sections with their sizes |
+| `GET/PUT/DELETE` | `/api/projects/:slug/doc?path=` | Read (optionally `&section=`), write, or delete one note. Reads return the full record with section sizes; writes return a receipt |
+| `POST` | `/api/projects/:slug/sections` | Edit one section: `{ path, heading_path, old_string, new_string, replace_all? }` for search/replace, or `{ path, heading_path, content, old_content? }` for the whole body |
 | `GET/POST` | `/api/projects/:slug/memories` | List or add memories `{ text, target_path? }` |
 | `DELETE` | `/api/projects/:slug/memories/:id` | Delete a memory |
 | `GET` | `/api/projects/:slug/skills` | List skill summaries |
 | `GET/PUT/DELETE` | `/api/projects/:slug/skills/:name` | Read (`?revision=` optional), save `{ description, content, expected_revision? }`, or delete a skill |
-| `POST` | `/api/search` | Search `{ project, query, kind?: "memories"\|"notes"\|"skills", limit? }`; omit `kind` for memories + notes |
+| `POST` | `/api/search` | Search `{ project, query, skills?, memories? }`; returns skills, then memories |
 | `POST` | `/mcp` | JSON-RPC MCP endpoint |
 
 ## Dashboard
