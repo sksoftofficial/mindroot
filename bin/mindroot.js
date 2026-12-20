@@ -8,16 +8,17 @@ const [command, ...rest] = process.argv.slice(2);
 const usage = `mindroot — persistent memory for AI agents
 
 Usage:
-  mindroot init                          Initialize store and download model
+  mindroot init                             Initialize store and download model
   mindroot install <opencode|claude|codex>  Initialize, start, and configure a coding agent globally
-  mindroot start [--foreground]          Start the service in the background (or foreground)
-  mindroot stop                          Stop the running service
-  mindroot restart                       Restart the service (stop + start)
-  mindroot status                        Show whether the service is running
-  mindroot dashboard                     Open the dashboard in your browser
+  mindroot install systemd                  Install an auto-starting systemd user service (Linux)
+  mindroot start [--foreground]             Start the service in the background (or foreground)
+  mindroot stop                             Stop the running service
+  mindroot restart                          Restart the service (stop + start)
+  mindroot status                           Show whether the service is running
+  mindroot dashboard                        Open the dashboard in your browser
   mindroot call <tool> ['<json arguments>' | -]
-                                         Call a tool exactly as a model does: same endpoint, same arguments, same text back
-  mindroot tools [<name>] [--pretty]     Print the tool catalog the model receives, as the service sends it
+                                                 Call a tool exactly as a model does: same endpoint, same arguments, same text back
+  mindroot tools [<name>] [--pretty]        Print the tool catalog the model receives, as the service sends it
 `;
 
 // The service commands load below, on demand: they pull in the database driver, whose startup

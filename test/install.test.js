@@ -121,7 +121,7 @@ test("respects XDG_CONFIG_HOME and the explicit OpenCode directory override", (t
 });
 
 test("rejects missing or unsupported install targets before initialization", async () => {
-  for (const args of [[], ["unknown"], ["opencode", "extra"], ["claude", "codex"]]) {
-    await assert.rejects(install(args), /usage: mindroot install <opencode\|claude\|codex>/);
+  for (const args of [[], ["unknown"], ["opencode", "extra"], ["claude", "codex"], ["systemd", "extra"]]) {
+    await assert.rejects(install(args), /usage: mindroot install <opencode\|claude\|codex\|systemd>/);
   }
 });

@@ -1,11 +1,16 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parse, modify, applyEdits } from "jsonc-parser";
 import { parse as parseToml, patch as patchToml } from "@decimalturn/toml-patch";
 import { ensureConfig } from "../paths.js";
+import { UNIT, run, unitLoaded, unitStatus } from "../systemd.js";
 import { init } from "./init.js";
-import { start } from "./start.js";
+import { isRunning, restart, start, stop } from "./start.js";
+
+const BIN = fileURLToPath(new URL("../../bin/mindroot.js", import.meta.url));
 
 function readPolicy() {
   return fs.readFileSync(new URL("../../INSTRUCTIONS.md", import.meta.url), "utf8").trim();
@@ -190,10 +195,94 @@ const TARGETS = {
   },
 };
 
+function atomicWrite(file, content, mode) {
+  const temp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${crypto.randomUUID()}.tmp`);
+  let fd;
+  try {
+    fd = fs.openSync(temp, "wx", mode);
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.chmodSync(temp, mode);
+    fs.renameSync(temp, file);
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    try { fs.unlinkSync(temp); } catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
+}
+
+// systemd splits unit values with shell-like quoting, where `\"` and `\\` are escapes.
+function quote(value) {
+  return `"${value.replace(/["\\]/g, "\\$&")}"`;
+}
+
+export function systemdUnit({ nodeBin = process.execPath, mindrootBin = BIN, mindrootDir = process.env.MINDROOT_DIR } = {}) {
+  // The start limit turns a start that keeps failing (for example because something else holds
+  // the port) into a failed unit instead of an endless restart loop; `mindroot start` resets it.
+  return `[Unit]
+Description=Mindroot memory service for AI agents
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Environment="MINDROOT_SYSTEMD=1"
+ExecStart=${quote(nodeBin)} ${quote(mindrootBin)} start --foreground${mindrootDir ? `\nEnvironment=${quote(`MINDROOT_DIR=${mindrootDir}`)}` : ""}
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+`;
+}
+
+export async function installSystemd({ run: exec = run, home = os.homedir(), loaded = unitLoaded, initialize = init } = {}) {
+  if (process.platform !== "linux") throw new Error("mindroot install systemd requires Linux");
+  try {
+    exec("systemctl", ["--version"]);
+  } catch (err) {
+    throw new Error(`systemd is required: ${err.message}`);
+  }
+  const ctl = (args) => exec("systemctl", ["--user", ...args]);
+  const wasLoaded = loaded();
+  // The model is cached here rather than by the unit's first request, which would otherwise
+  // download it inside the service.
+  await initialize();
+
+  // A detached instance holds the port the unit is about to bind, and the CLI could not stop it
+  // once the unit is loaded: hand over while the pidfile still names a CLI-owned process.
+  if (!wasLoaded && isRunning()) await stop({ managed: () => false });
+  const active = unitStatus(ctl).ActiveState === "active";
+
+  const unitDir = path.join(home, ".config", "systemd", "user");
+  const unitPath = path.join(unitDir, UNIT);
+  const unit = systemdUnit();
+  fs.mkdirSync(unitDir, { recursive: true, mode: 0o700 });
+  const previous = fs.existsSync(unitPath) ? fs.readFileSync(unitPath, "utf8") : null;
+  atomicWrite(unitPath, unit, 0o600);
+
+  try {
+    exec("loginctl", ["enable-linger"]);
+  } catch (err) {
+    console.error(`warning: could not enable lingering; mindroot will start on login instead of boot (${err.message})`);
+  }
+  ctl(["daemon-reload"]);
+  ctl(["enable", UNIT]);
+  console.log(`installed systemd user service ${unitPath} (Restart=always, enabled at boot via lingering)`);
+
+  const options = { managed: () => true, run: ctl };
+  if (active && previous !== unit) await restart(options);
+  else await start([], options);
+  return unitPath;
+}
+
 export async function install(argv = []) {
+  if (argv.length === 1 && argv[0] === "systemd") {
+    return installSystemd();
+  }
   const target = argv.length === 1 ? TARGETS[argv[0]] : undefined;
   if (!target) {
-    throw new Error("usage: mindroot install <opencode|claude|codex>");
+    throw new Error("usage: mindroot install <opencode|claude|codex|systemd>");
   }
   await init();
   await start();

@@ -26,7 +26,7 @@ Mindroot is a tiny Node.js service that gives your AI agents project-scoped hybr
 - **REST API** — the same operations over `POST/GET/PUT/DELETE /api/*` for scripts and integrations.
 - **Dashboard** — web UI at `/` for browsing notes, memories, and skills, editing Markdown, and inspecting skill revisions.
 - **CLI** — `call` runs any tool exactly as a model does, `tools` prints the catalog models receive, plus service management.
-- **Background service** — `mindroot start` daemonizes, writes a pidfile, and waits until healthy; `stop` and `restart` manage it.
+- **Background service** — `mindroot start` daemonizes, writes a pidfile, and waits until healthy; `stop` and `restart` manage it. On Linux, `mindroot install systemd` replaces that process with an auto-starting, self-restarting systemd user service driven by the same commands.
 - **Self-healing reads** — note reads verify a stored content hash and silently re-index files edited externally.
 - **Surgical edits** — `update_section` replaces exact text inside one section (`old_string` → `new_string`, unique unless `replace_all`); a miss writes nothing and reports the closest current lines.
 - **Context budget** — MCP results carry only what an agent can act on: writes return a receipt instead of the note, whole-note reads over 8,000 characters come back as an outline with section sizes, and oversize listings drop detail. The REST API returns full records.
@@ -44,12 +44,13 @@ Requires Node.js >= 22.
 npm install -g @sksoftofficial/mindroot   # or: npm link from a clone
 mindroot init                              # creates store, schema, api key; caches the embedding model (~316MB)
 mindroot start                             # daemonizes and waits until healthy
+mindroot install systemd                   # Linux: auto-starting service instead, see Service management
 ```
 
 ## Service management
 
 ```sh
-mindroot start            # start in the background, wait for /health
+mindroot start            # start in the background, wait for /health (through systemd when installed)
 mindroot start --foreground  # run attached for debugging
 mindroot stop             # stop the pidfile process (escalates when needed)
 mindroot restart          # stop + start
@@ -57,7 +58,17 @@ mindroot status           # pidfile, health endpoint, and key consistency check
 mindroot dashboard        # open the dashboard in your browser
 ```
 
-The default address is `127.0.0.1:7620`, configurable in `~/.mindroot/config.json`. There is no crash auto-restart.
+The default address is `127.0.0.1:7620`, configurable in `~/.mindroot/config.json`. The plain background process has no crash auto-restart; the systemd unit below has.
+
+### systemd (Linux)
+
+```sh
+mindroot install systemd   # auto-starting systemd user service instead of the pidfile process
+```
+
+Run `mindroot install systemd` to keep Mindroot always up. It initializes the store and model cache, writes the user service `~/.config/systemd/user/mindroot.service` running `mindroot start --foreground` with `Restart=always`, enables lingering so the service starts at boot before login, and starts it immediately. A `MINDROOT_DIR` set at install time is pinned in the unit. Re-run the command to refresh the unit file; an already running unit is restarted only when the file changed.
+
+While the unit exists, `mindroot start`, `stop`, `restart`, and `status` act through systemd, so the CLI never starts a second process that races the unit for the port; logs go to `journalctl --user -u mindroot.service`. Without a unit they manage a detached pidfile process as before. The unit gives up after 10 failed starts per minute instead of restarting forever — check the journal, then `mindroot start`, which resets the limit. To return to the plain background process: `systemctl --user disable --now mindroot.service && rm ~/.config/systemd/user/mindroot.service && systemctl --user daemon-reload`.
 
 ## Quick start (MCP)
 
@@ -169,7 +180,8 @@ The CLI drives the same tools a model does. `mindroot call` sends one tool call 
 |---|---|
 | `mindroot init` | Initialize store + model cache (idempotent) |
 | `mindroot install <opencode\|claude\|codex>` | Initialize, start, and configure a coding agent globally |
-| `mindroot start [--foreground]` | Daemonize the service (or run foreground for debugging) |
+| `mindroot install systemd` | Install the auto-starting systemd user service (Linux) |
+| `mindroot start [--foreground]` | Daemonize the service (or run foreground for debugging); through its systemd user service when installed |
 | `mindroot stop` | Stop the running service |
 | `mindroot restart` | Restart the service (stop + start) |
 | `mindroot status` | Show whether the service is running |
@@ -249,7 +261,7 @@ Everything lives under `~/.mindroot/`:
 - `notes/<project>/` — your markdown notes
 - `models/` — cached ONNX embedding model
 - `mindroot.db` — SQLite index, skill Markdown content, and skill revisions (WAL mode)
-- `mindroot.pid` / `mindroot.log` — written by `start`/`stop`
+- `mindroot.pid` / `mindroot.log` — written by `start`/`stop` while the service runs as a plain background process; under systemd the journal replaces the log
 
 Set `MINDROOT_DIR` to relocate the whole store.
 
